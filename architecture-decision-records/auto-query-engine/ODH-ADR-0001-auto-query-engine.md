@@ -3,7 +3,7 @@
 |                |            |
 | -------------- | ---------- |
 | Date           | 2026-11-19 |
-| Scope          | AutoRAG Component |
+| Scope          | Auto Query Engine (AutoRAG and Data Connect Hub) |
 | Status         | Proposed |
 | Authors        | Lukasz Cmielowski |
 | Supersedes     | N/A |
@@ -13,13 +13,15 @@
 
 ## What
 
-Extend AutoRAG with **Auto Query Engine** to automate Text-to-SQL optimization. The engine translates natural-language questions into SQL and executes read-only queries through **Data Connect Hub (DCH)** using **Apache Arrow Flight SQL**. It reuses AutoRAG’s experiment orchestration, model bindings, tracking, and artifact management.
+This ADR proposes **Auto Query Engine** to automate Text-to-SQL optimization. The engine would translate natural-language questions into SQL and execute read-only queries through **Data Connect Hub (DCH)** using **Apache Arrow Flight SQL**.
+
+**Ownership remains open.** The proposal compares three ways to assign responsibility for optimization and inference.
 
 ## Why
 
 Enterprise knowledge is split between unstructured documents (handled by document AutoRAG) and structured tables in data warehouses, lakehouses, and operational databases. Vector-based RAG fails on aggregations, multi-table joins, temporal comparisons, and exact numerical lookups.
 
-At the same time, raw LLM Text-to-SQL accuracy degrades sharply on real enterprise schemas due to large table counts, ambiguous column names, dialect differences, and domain-specific categorical values. By applying AutoRAG's automated hyperparameter/pattern search, offline indexing, and deterministic evaluation architecture on top of **DCH** (connection governance) and **Arrow Flight SQL** (standardized, high-throughput SQL execution), OpenShift AI users can optimize and deploy governed Text-to-SQL pipelines without custom connector engineering or external SaaS dependencies.
+Large schemas, ambiguous column names, SQL dialects, and domain-specific values make it difficult for a language model to generate accurate SQL. Comparing candidate configurations against a benchmark would help users choose a pipeline for their data while preserving DCH connection controls.
 
 ## Non-Goals
 
@@ -30,11 +32,27 @@ At the same time, raw LLM Text-to-SQL accuracy degrades sharply on real enterpri
 
 ## How
 
-### Architecture Overview
+### Ownership Options
+
+All three options use DCH for connection authorization and Flight SQL execution. They differ in who operates the optimization workflow and serves natural-language queries.
+
+| Option | Optimization | Inference | Main trade-off |
+| ------ | ------------ | --------- | -------------- |
+| **AutoRAG-owned** | AutoRAG runs trials, ranks patterns, and tracks results. | AutoRAG supplies the query module and manages its releases. | Reuses the experiment lifecycle. DCH clients need a separate integration to ask questions. |
+| **DCH-owned** | DCH manages experiments, evaluation, and pattern export. | DCH exposes query generation and execution through its API. | Gives clients one entry point. DCH would take on model management and experiment orchestration. |
+| **Shared ownership** | AutoRAG runs trials and exports optimized patterns. | DCH exposes inference through an optional Python service. | Both components can reuse the same query logic and scale independently. Their releases must support compatible library and pattern versions. |
+
+Under shared ownership, new DCH REST endpoints could forward requests to a separately deployed Python container. For example, `POST /connections/{id}/generate-sql` could return validated SQL and `POST /connections/{id}/ask` could also execute it under the caller's DCH authorization. The service could use a default configuration before any optimization run. AutoRAG trials would call the same Python library locally, avoiding traffic to the inference service.
+
+Before choosing an option, the teams need to agree on who maintains the inference API and container, how the service preserves caller permissions, and how schema profiling fits the [DCH architecture](../data-connect-hub/ODH-ADR-0001-data-connect-hub.md), which assigns higher-level schema management to the Catalog.
+
+### Example Workflow with AutoRAG Optimization
+
+The diagram and pipeline details below illustrate the two options where AutoRAG runs optimization. The inference module could run in an AutoRAG consumer or behind the proposed DCH endpoints. A DCH-owned implementation would also need to provide the experiment and artifact lifecycle.
 
 Users select Document RAG or Structured data / Text-to-SQL when creating an AutoRAG experiment. Both workflows share experiment settings, trial budgets and ranking, model bindings ([ODH-ADR-0008](../autorag/ODH-ADR-0008-openai-compatible-model-support.md)), KFP v2 orchestration, MLflow tracking ([ODH-ADR-0006](../autorag/ODH-ADR-0006-mlflow-integration.md)), and results and artifact management.
 
-Auto Query Engine is a separate Text-to-SQL module with dedicated pipeline inputs, search dimensions, and evaluation metrics. It owns schema profiling, SQL generation and validation, dialect handling, and DCH / Flight SQL execution:
+The proposed workflow has three stages.
 
 1. **Schema Profiling & Semantic Indexing (Offline Phase):** Connects to the target DCH data source via Arrow Flight SQL (`GetCatalogs`, `GetDbSchemas`, `GetTables`, `GetPrimaryKeys`), collects bounded column statistics and distinct categorical value samples, and constructs a searchable schema representation.
 2. **Pattern Search & Optimization (KFP Trials):** Evaluates candidate Text-to-SQL pipeline configurations across schema-linking, semantic enrichment, few-shot retrieval, prompting, self-correction, and LLM choices against a benchmark dataset.
@@ -111,7 +129,7 @@ Each optimization trial composes a candidate Text-to-SQL pipeline across the fol
 
 ### Evaluation Metrics and Ranking
 
-The workflow reuses AutoRAG's evaluation orchestration and ranking, with dedicated SQL metrics rather than document-RAG retrieval and answer metrics. [ODH-ADR-0005](../autorag/ODH-ADR-0005-rag-pattern-evaluation.md) must be extended to describe this evaluation contract:
+With AutoRAG handling optimization, the workflow would reuse its evaluation and ranking logic. [ODH-ADR-0005](../autorag/ODH-ADR-0005-rag-pattern-evaluation.md) would need to cover the following SQL metrics.
 
 - **Execution Accuracy (EX) [Primary]:** Percentage of evaluation questions whose generated SQL returns an Arrow result set semantically equivalent to the golden SQL result (order-invariant row/column comparison with configurable floating-point tolerance).
 - **Valid SQL Rate:** Percentage of generated queries that pass AST read-only validation and Flight SQL `Prepare`/`EXPLAIN` without syntax, missing-column, or permission errors.
@@ -131,7 +149,7 @@ When users lack a curated `(question, golden_sql)` evaluation dataset:
 
 ### Winning Pattern Artifact and Consumption
 
-Winning patterns use a distinct `structured_query` pattern type within AutoRAG's artifact lifecycle. [ODH-ADR-0004](../autorag/ODH-ADR-0004-rag-pattern-inference.md) must be extended with its inference contract and consumer dispatch before existing consumers can load this type. Each Text-to-SQL pattern records the following information.
+For AutoRAG optimization, the proposed artifact type is `structured_query`. Supporting it in existing consumers would require extending [ODH-ADR-0004](../autorag/ODH-ADR-0004-rag-pattern-inference.md) to describe how consumers recognize and load the pattern. Each pattern would include the following information.
 
 - DCH connection reference (`dch_connection_name`), catalog/schema scope, and SQL dialect.
 - Serialized schema index, semantic enrichments, and few-shot retrieval store.
@@ -143,7 +161,7 @@ At inference time, the reusable query module loads the winning pattern, generate
 
 For applications that need a natural-language answer, the module can also use the query results to ground a generated summary. This optional step enables **Structured RAG**.
 
-### Inference Flow
+### Inference with an Optimized Pattern
 
 The winning pattern determines whether to check SQL with `Prepare` or `EXPLAIN` before execution. Every generated query, including each correction, must pass the read-only check.
 
@@ -165,12 +183,10 @@ flowchart TB
     Execute -->|Succeeded| Result["Return the Arrow table and an optional<br/>summary grounded in the results"]
 ```
 
-## Alternatives
+## Other Alternatives
 
 | Option | Advantages | Drawbacks |
 | ------ | ---------- | --------- |
-| AutoRAG Text-to-SQL workflow on DCH + Arrow Flight SQL (selected) | Shares experiment orchestration, model bindings, tracking, and results UX; reuses DCH connection governance and standardized SQL execution. | Requires Flight SQL endpoint availability, dedicated SQL evaluation, and a `structured_query` artifact contract. |
-| Auto Query Engine as a DCH capability | Places natural-language querying alongside connection discovery, authorization, and Flight SQL access. | Extends DCH's data-access scope into model selection, optimization trials, evaluation, and inference; requires experiment orchestration and results UX. |
 | Auto Query Engine as a Training Service workload | Could reuse the emerging service's job submission, scheduling, and backend lifecycle capabilities. | Requires a Text-to-SQL optimization runtime and an API beyond the current training-specific model/dataset/algorithm contract; query inference and results UX still need ownership. |
 | Standalone Auto Query Engine product/service | Independent lifecycle and UX for structured-data users. | Duplicates experiment, model-connection, tracking, and results capabilities already provided by AutoRAG. |
 | Require a live NVIDIA Auto Ontology service | Makes centrally updated definitions available at query time. | Adds a runtime service dependency and makes it harder to reproduce a trial after definitions change. |
