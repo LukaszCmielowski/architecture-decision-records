@@ -55,6 +55,7 @@ flowchart TB
     end
 
     Setup --> Profile
+    Ossie["Apache Ossie YAML<br/>User-provided or exported by NVIDIA Auto Ontology"] -.->|Optional| Profile
     Benchmark --> Evaluate
     Models -.-> Trials
     Evaluate -->|Metrics and results| MLflow["MLflow experiment tracking"]
@@ -75,12 +76,21 @@ flowchart TB
 
 Optimization runs use the authorized run identity; inference uses the runtime caller's DCH authorization context. Database credentials remain behind DCH. The exported pattern supports inference independently of the KFP optimization workflow.
 
+### Optional Business Definitions with Apache Ossie
+
+Auto Query Engine accepts an [Apache Ossie](https://github.com/apache/ossie/blob/main/core-spec/spec.md) YAML model to map business terms to fields, relationships, and metric definitions. For example, a schema can identify invoice and refund tables, but a reviewed definition of *net revenue* tells the engine which discounts and refunds to subtract and how to join the tables without double-counting sales.
+
+Users can supply their own model or export one from [NVIDIA Auto Ontology](https://github.com/NVIDIA/auto-ontology). The initial integration consumes the file offline. [Apache's NVIDIA converter](https://github.com/apache/ossie-converters/tree/main/nvidia) can translate an existing Auto Ontology model without a running NVIDIA service. Generating a model from a live source is a separate, future integration that would require verifying DCH metadata support and routing profiling queries through Flight SQL.
+
+During profiling, the engine resolves model references against the DCH schema and `target_tables`. It rejects unresolved or out-of-scope references before trials start. For each question, enriched trials retrieve relevant definitions from the index as context for SQL generation. The engine never executes imported expressions directly. Generated SQL follows the same read-only validation and DCH authorization path as every other trial.
+
 ### Pipeline Inputs
 
 | Parameter | Type | Requirement | Description |
 | --------- | ---- | ----------- | ----------- |
 | `dch_connection_name` | `str` | Required | Name of the DCH connection resource in the run's namespace defining the Flight SQL endpoint, catalog/schema scope, and auth configuration. |
 | `target_tables` | `list[str]` | Optional | Allowlist of `schema.table` patterns to scope profiling and query generation. Defaults to all accessible tables in the DCH connection scope. |
+| `semantic_model_ref` | `str` | Optional | Reference to an Apache Ossie YAML artifact. Omitting it excludes Ossie enrichment from the search space. |
 | `benchmark_dataset_ref` | `str` | Optional | Reference to evaluation dataset of `(question, golden_sql)` or `(question, expected_result)` pairs. If omitted, triggers synthetic benchmark generation with optional human-in-the-loop review. |
 | `model_bindings` | — | Required | Mutually exclusive MaaS (`maas_secret_name`, `generation_models`, `embedding_models`) or direct OpenAI-compatible Secrets (`generation_model_secret_name`, `embedding_model_secret_name`) per [ODH-ADR-0008](../autorag/ODH-ADR-0008-openai-compatible-model-support.md). |
 | `max_query_timeout_sec` | `int` | Optional | Hard execution timeout per Flight SQL query during profiling and evaluation trials (default: `30`). |
@@ -93,7 +103,7 @@ Each optimization trial composes a candidate Structured RAG pipeline across the 
 | Dimension | Candidate Strategies |
 | --------- | -------------------- |
 | **Schema Linking & Pruning** | Full DDL injection (small schemas), vector similarity over table/column embeddings, foreign-key 1-hop graph expansion. |
-| **Semantic Enrichment** | Raw DDL only, DDL + sample distinct values (`SELECT DISTINCT`), LLM-enriched column/table descriptions cached during profiling. |
+| **Semantic Enrichment** | Raw DDL only, DDL with sample distinct values (`SELECT DISTINCT`), cached LLM descriptions, or relevant Ossie terms, relationships, and metrics when supplied. |
 | **Few-Shot / Golden SQL Retrieval** | Zero-shot, static top-$k$ examples, dynamic similarity retrieval over validated `(question, SQL)` pairs. |
 | **Generation & Prompt Strategy** | Direct SQL generation, Chain-of-Thought decomposition, CTE-first modular query synthesis, dialect-specific system instructions (ANSI, Trino, Postgres, DuckDB). |
 | **Validation & Self-Correction** | Single-pass execution vs. Flight SQL `Prepare` / `EXPLAIN` syntax & schema check with $N \in \{1, 2\}$ error-reflection retries. |
@@ -109,6 +119,8 @@ The workflow reuses AutoRAG's evaluation orchestration and ranking, with dedicat
 
 Trials failing safety validation or exceeding timeout thresholds are penalized or disqualified from winning-pattern selection.
 
+When a semantic model is supplied, compare trials with and without its definitions on the same benchmark using the same generation model. Use independently reviewed expected results for business metrics so the benchmark can detect incorrect definitions. Track the change in execution accuracy, latency, and token cost in MLflow.
+
 ### Cold-Start Synthetic Benchmark Generation
 
 When users lack a curated `(question, golden_sql)` evaluation dataset:
@@ -123,6 +135,7 @@ Winning patterns use a distinct `structured_query` pattern type within AutoRAG's
 
 - DCH connection reference (`dch_connection_name`), catalog/schema scope, and SQL dialect.
 - Serialized schema index, semantic enrichments, and few-shot retrieval store.
+- If Ossie enrichment wins, the indexed definitions, source artifact digest, and retrieval settings needed to reproduce the result without contacting the ontology provider.
 - Prompt templates, retry policy, and SQL safety guardrails (`max_rows_limit`, `max_query_timeout_sec`).
 - Model binding metadata (`maas` or `openai`, model IDs, endpoints, Secret names).
 
@@ -158,6 +171,7 @@ flowchart TB
 | Auto Query Engine as a DCH capability | Places natural-language querying alongside connection discovery, authorization, and Flight SQL access. | Extends DCH's data-access scope into model selection, optimization trials, evaluation, and inference; requires experiment orchestration and results UX. |
 | Auto Query Engine as a Training Service workload | Could reuse the emerging service's job submission, scheduling, and backend lifecycle capabilities. | Requires a structured-query optimization runtime and an API beyond the current training-specific model/dataset/algorithm contract; query inference and results UX still need ownership. |
 | Standalone Auto Query Engine product/service | Independent lifecycle and UX for structured-data users. | Duplicates experiment, model-connection, tracking, and results capabilities already provided by AutoRAG. |
+| Require a live NVIDIA Auto Ontology service | Makes centrally updated definitions available at query time. | Adds a runtime service dependency and makes it harder to reproduce a trial after definitions change. |
 | Direct per-database SQLAlchemy / JDBC connectors in KFP pods | Broadest legacy database support without Flight SQL. | Duplicates credential, driver, and TLS management already solved by DCH; bloats pipeline container images with proprietary drivers; inconsistent cursor/type serialization. |
 | Zero-shot / static Text-to-SQL agent without AutoML optimization | Faster initial implementation; no offline profiling or trial search needed. | Low accuracy on enterprise schemas (>50 tables, cryptic column names); no systematic comparison of models, schema-linking strategies, or cost/latency trade-offs. |
 | Materialize all structured tables as text chunks into Vector AutoRAG | Reuses existing unstructured AutoRAG pipeline unchanged. | Fails on aggregations, joins, math, and large tables; high storage duplication and stale data synchronization issues. |
