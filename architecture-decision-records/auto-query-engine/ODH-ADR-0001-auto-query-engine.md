@@ -128,6 +128,28 @@ Winning patterns use a distinct `structured_query` pattern type within AutoRAG's
 
 At inference time, the reusable query module loads the winning pattern, generates SQL, validates it via AST inspection, executes it over Arrow Flight SQL using the runtime caller's DCH authorization context, and optionally synthesizes a natural-language summary grounded in the returned Arrow table. Notebooks, MCP tools, and deployed applications can consume this module independently of the KFP optimization pipeline.
 
+### Inference Flow
+
+The winning pattern determines whether to check SQL with `Prepare` or `EXPLAIN` before execution. Every generated query, including each correction, must pass the read-only check.
+
+```mermaid
+flowchart TB
+    Question["Receive a question and load the winning pattern"] --> Generate["Generate SQL for the target dialect"]
+    Generate --> Safe{"Does the SQL parse as<br/>a read-only query?"}
+    Safe -->|No| Reject["Reject before Flight SQL submission"]
+    Safe -->|Yes| Limit["Apply the row limit to unaggregated queries"]
+    Limit --> Check{"Flight SQL precheck enabled?"}
+    Check -->|Yes| Prepare["Run Prepare or EXPLAIN through DCH"]
+    Check -->|No| Execute
+    Prepare -->|Passed| Execute["Execute via Flight SQL with a timeout<br/>using the caller's DCH authorization"]
+    Prepare -->|Failed| Retry{"Correction allowed<br/>and retries left?"}
+    Retry -->|Yes| Correct["Revise SQL using the error"]
+    Correct --> Safe
+    Retry -->|No| Stop["Return the error"]
+    Execute -->|Failed| Stop
+    Execute -->|Succeeded| Result["Return the Arrow table and an optional<br/>summary grounded in the results"]
+```
+
 ## Alternatives
 
 | Option | Advantages | Drawbacks |
